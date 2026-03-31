@@ -26,17 +26,20 @@ STREAM_PID=$!
 sleep 5
 
 # 启动 Cloudflare Tunnel
-nohup cloudflared tunnel --url http://localhost:8501 --loglevel info > /tmp/cloudflared_streamlit.log 2>&1 &
-TUNNEL_PID=$!
-sleep 8
-
-# 获取 Tunnel URL
-sleep 3
-TUNNEL_URL=$(grep -o 'https://[^ ]*\.trycloudflare\.com' /tmp/cloudflared_streamlit.log | head -1)
-
-if [ -n "$TUNNEL_URL" ]; then
-    echo "${TUNNEL_URL}" > ${APP_DIR}/tunnel_url.txt
-    log_msg "✅ 服务已启动: ${TUNNEL_URL}"
+if ! command -v cloudflared &> /dev/null; then
+    log_msg "⚠️ cloudflared 未安装，跳过 Tunnel 启动"
+    log_msg "✅ Streamlit 本地服务已启动 (PID: ${STREAM_PID})"
 else
-    log_msg "⚠️ Tunnel URL 获取失败"
+    nohup cloudflared tunnel --url http://localhost:8501 --loglevel info > /tmp/cloudflared_streamlit.log 2>&1 &
+    TUNNEL_PID=$!
+    sleep 11
+
+    # 获取 Tunnel URL
+    TUNNEL_URL=$(grep -o 'https://[^ ]*\.trycloudflare\.com' /tmp/cloudflared_streamlit.log | head -1)
+    if [ -n "$TUNNEL_URL" ]; then
+        echo "${TUNNEL_URL}" > "${APP_DIR}/tunnel_url.txt"
+        log_msg "✅ 服务已启动: ${TUNNEL_URL}"
+    else
+        log_msg "⚠️ Tunnel URL 获取失败"
+    fi
 fi

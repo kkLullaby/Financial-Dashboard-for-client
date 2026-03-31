@@ -65,14 +65,20 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 # Sina 板块名称 → label 映射（由 load_sector_board_df 填充，供成份股查询使用）
 _sina_sector_label_map: Dict[str, str] = {}
 
+# 本次运行内的板块数据缓存，避免同一进程内重复发起网络请求
+_sector_board_df_cache: pd.DataFrame = pd.DataFrame()
+
 def load_sector_board_df() -> pd.DataFrame:
     """统一准备板块资金口径。
     优先级：① Sina 实时板块（49行业，成交额元，附 label 供成份股查询）
              ② THS 板块摘要（有真实成交额，名称与 EM 个股行业字段一致）
              ③ EM 板块列表（时有维护，作为备选）
              ④ THS 板块名单（等权占位，最后兜底）
+    同一进程内多次调用时直接返回缓存，避免重复网络请求。
     """
-    global _sina_sector_label_map
+    global _sina_sector_label_map, _sector_board_df_cache
+    if not _sector_board_df_cache.empty:
+        return _sector_board_df_cache
     _sina_sector_label_map.clear()
 
     # ① 首选 Sina 实时板块（自带 label，可直接查成份股，最快 0.2s）
@@ -94,6 +100,7 @@ def load_sector_board_df() -> pd.DataFrame:
                 result = df_sina[['板块名称', 'turnover_amount']].reset_index(drop=True)
                 if not result.empty:
                     logging.info(f"✅ Sina 板块数据加载成功，共 {len(result)} 个板块")
+                    _sector_board_df_cache = result
                     return result
         except Exception as e:
             if attempt < 2:
@@ -114,6 +121,7 @@ def load_sector_board_df() -> pd.DataFrame:
             result = df_sum[['板块名称', 'turnover_amount']].reset_index(drop=True)
             if not result.empty:
                 logging.info(f"✅ THS 板块摘要加载成功，共 {len(result)} 个板块")
+                _sector_board_df_cache = result
                 return result
     except Exception as e:
         logging.warning(f"THS 板块摘要接口异常: {e}")
@@ -141,6 +149,7 @@ def load_sector_board_df() -> pd.DataFrame:
                 result = df[[name_col, 'turnover_amount']].rename(columns={name_col: '板块名称'})
                 if not result.empty:
                     logging.info("✅ EM 板块列表加载成功（备选路径）")
+                    _sector_board_df_cache = result
                     return result
     except Exception as e:
         logging.warning(f"EM 板块列表接口异常: {e}")
@@ -154,7 +163,9 @@ def load_sector_board_df() -> pd.DataFrame:
             df_ths['板块名称'] = df_ths[name_col].astype(str).str.strip()
             df_ths['turnover_amount'] = 1.0  # 等权占位
             logging.warning("⚠️ 所有成交额接口均失败，回落等权模式")
-            return df_ths[['板块名称', 'turnover_amount']].reset_index(drop=True)
+            result = df_ths[['板块名称', 'turnover_amount']].reset_index(drop=True)
+            _sector_board_df_cache = result
+            return result
     except Exception as e:
         logging.error(f"THS 板块名单接口也失败: {e}")
 
@@ -163,9 +174,9 @@ def load_sector_board_df() -> pd.DataFrame:
 def format_stock_code(code: str) -> str:
     code = str(code).strip()
     if len(code) != 6: return code
-    if code.startswith(('60', '68')): return f"sh{code}"
-    elif code.startswith(('00', '30')): return f"sz{code}"
-    elif code.startswith(('4', '8', '9')): return f"bj{code}"
+    if code.startswith(('60', '68', '90')):   return f"sh{code}"  # 沪A + 沪B(900xxx)
+    elif code.startswith(('00', '30', '20')): return f"sz{code}"  # 深A + 深B(200xxx)
+    elif code.startswith(('4', '8')):         return f"bj{code}"  # 北交所
     return code
 
 def read_my_stocks(filepath: str) -> List[str]:
@@ -363,10 +374,10 @@ def calculate_last_trading_day() -> str:
     weekday = now.weekday()
     if weekday == 0:  # 周一
         delta = 3  # 回退到上周五
+    elif weekday == 5:  # 周六
+        delta = 1  # 回退到上周五
     elif weekday == 6:  # 周日
         delta = 2  # 回退到上周五
-    elif weekday == 7:  # 周六
-        delta = 1  # 回退到上周五
     else:
         delta = 1
     return (now - datetime.timedelta(days=delta)).strftime('%Y-%m-%d')
@@ -421,10 +432,9 @@ def get_market_summary_stats(sina_total_yi: float = 0.0) -> Dict[str, Any]:
                         sz_last = sz_hist.iloc[-1]
                         logging.info(f"获取昨日数据: SH={sh_last['date']}, SZ={sz_last['date']}")
                         yest_total_yi = (sh_last['amount'] + sz_last['amount']) / 100000000
-                        # 成功获取后更新缓存
+                        # 成功获取后更新缓存（yesterday_date 用实际交易日期，非简单减1天）
                         cache['yesterday_total_yi'] = yest_total_yi
-                        yesterday_str = (datetime.datetime.now() - datetime.timedelta(days=1)).strftime('%Y-%m-%d')
-                        cache['yesterday_date'] = yesterday_str
+                        cache['yesterday_date'] = calculate_last_trading_day()
                         _save_volume_cache(cache)
                 break
             except Exception as e:
@@ -432,19 +442,20 @@ def get_market_summary_stats(sina_total_yi: float = 0.0) -> Dict[str, Any]:
                     time.sleep(1)
                 else:
                     logging.warning(f"EM接口获取昨日数据失败，尝试使用缓存: {e}")
+
+        # 回退逻辑：API 全部失败后在循环外执行，确保只触发一次
+        if yest_total_yi == 0 and 'yesterday_total_yi' in cache:
             # 回退1：直接使用缓存的昨日数据（缓存中存储的就是上一个完整交易日）
-            if yest_total_yi == 0 and 'yesterday_total_yi' in cache:
-                yest_total_yi = cache['yesterday_total_yi']
-                cached_date = cache.get('yesterday_date', '')
-                logging.info(f"使用缓存的上交易日成交额: {yest_total_yi:.0f}亿 (缓存日期: {cached_date})")
+            yest_total_yi = cache['yesterday_total_yi']
+            cached_date = cache.get('yesterday_date', '')
+            logging.info(f"使用缓存的上交易日成交额: {yest_total_yi:.0f}亿 (缓存日期: {cached_date})")
+        elif yest_total_yi == 0 and 'realtime_total_yi' in cache:
             # 回退2：使用前一天的 realtime_total_yi 作为昨日全天（更可靠）
-            elif yest_total_yi == 0 and 'realtime_total_yi' in cache:
-                prev_realtime = cache.get('realtime_total_yi', 0)
-                if prev_realtime > 0:
-                    yest_total_yi = prev_realtime
-                    # 用 realtime_date 作为 yesterday_date（上次运行的日期）
-                    cache['yesterday_date'] = cache.get('realtime_date', calculate_last_trading_day())
-                    logging.info(f"使用昨日实时数据作为昨日全天: {yest_total_yi:.0f}亿")
+            prev_realtime = cache.get('realtime_total_yi', 0)
+            if prev_realtime > 0:
+                yest_total_yi = prev_realtime
+                cache['yesterday_date'] = cache.get('realtime_date', calculate_last_trading_day())
+                logging.info(f"使用昨日实时数据作为昨日全天: {yest_total_yi:.0f}亿")
 
         if sina_total_yi > 0:
             # ✅ 使用 Sina 板块实时汇总作为今日成交：比 EM daily 更及时
@@ -568,9 +579,6 @@ def main():
             sector_ratios[sn] = (sector_amounts[sn] * 10000) / (ths_total * 1e8) * 100
     
     radar_data["sector_ratios"] = sector_ratios
-    # THS 全市场成交额（万元）用于占比计算
-    sector_amounts_ths = {sn: ths_total * 10000 / len(sector_amounts) if ths_total > 0 and sector_amounts else sector_amounts[sn] for sn in sector_amounts}
-    # 保持原有的 Sina 板块成交额用于展示，但总量用 THS
     radar_data["sector_amounts"] = sector_amounts
     radar_data["market_summary"] = get_market_summary_stats(sina_total_yi=ths_total)
     

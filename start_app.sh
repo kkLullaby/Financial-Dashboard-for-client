@@ -40,14 +40,18 @@ fi
 
 # 3. 启动 Cloudflare Tunnel
 echo -e "${YELLOW}[3/4]${NC} 启动 Cloudflare Tunnel..."
-nohup cloudflared tunnel --url http://localhost:8501 --loglevel info > "${TUNNEL_LOG}" 2>&1 &
-TUNNEL_PID=$!
-sleep 8
+if ! command -v cloudflared &> /dev/null; then
+    echo -e "  ${YELLOW}⚠ cloudflared 未安装，跳过 Tunnel${NC}"
+    TUNNEL_URL=""
+else
+    nohup cloudflared tunnel --url http://localhost:8501 --loglevel info > "${TUNNEL_LOG}" 2>&1 &
+    TUNNEL_PID=$!
+    sleep 11
 
-# 4. 获取 Tunnel URL
-echo -e "${YELLOW}[4/4]${NC} 获取公网地址..."
-sleep 3
-TUNNEL_URL=$(grep -o 'https://[^ ]*\.trycloudflare\.com' ${TUNNEL_LOG} | head -1)
+    # 4. 获取 Tunnel URL
+    echo -e "${YELLOW}[4/4]${NC} 获取公网地址..."
+    TUNNEL_URL=$(grep -o 'https://[^ ]*\.trycloudflare\.com' "${TUNNEL_LOG}" | head -1)
+fi
 
 echo ""
 echo "======================================"
@@ -64,4 +68,4 @@ echo ""
 echo "======================================"
 
 # 保存 URL
-echo "${TUNNEL_URL}" > "${APP_DIR}/tunnel_url.txt"echo "${TUNNEL_URL}" > "${APP_DIR}/tunnel_url.txt"
+echo "${TUNNEL_URL}" > "${APP_DIR}/tunnel_url.txt"

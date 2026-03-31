@@ -1,4 +1,23 @@
 __pycache__/
 *.pyc
+*.pyo
 .env
 *.log
+
+# 运行时动态生成的数据缓存（不纳入版本控制）
+data/fast_sniper_data.json
+data/sector_radar.json
+data/volume_cache.json
+data/radar_stock_names.json
+
+# Cloudflare Tunnel 临时 URL
+tunnel_url.txt
+tunnel_url.txtecho
+
+# 历史备份文件（用 git 自身管理版本）
+*.bak
+*.bak2
+*.bak3
+
+# 一次性调试脚本
+fix_*.py

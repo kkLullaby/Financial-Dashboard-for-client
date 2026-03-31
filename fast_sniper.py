@@ -322,7 +322,12 @@ def main():
         axis=1
     )
     def restore_code(row):
-        prefix = 'sh' if row['market'] == 1 else 'sz'
+        if row['market'] == 1:
+            prefix = 'sh'
+        elif row['market'] == 2:
+            prefix = 'bj'
+        else:
+            prefix = 'sz'
         return f"{prefix}{row['code']}"
         
     df['stock_code'] = df.apply(restore_code, axis=1)

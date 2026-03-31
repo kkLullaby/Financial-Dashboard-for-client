@@ -52,6 +52,7 @@ def load_stock_names():
     """
     # 第一层: 优先从雷达股缓存加载
     radar_path = os.path.join(BASE_DIR, "data", "radar_stock_names.json")
+    radar_map = {}
     try:
         if os.path.exists(radar_path):
             with open(radar_path, 'r', encoding='utf-8') as f:
@@ -60,9 +61,10 @@ def load_stock_names():
                     print(f"📦 加载板块专用名称库: {len(radar_map)} 只")
     except Exception as e:
         radar_map = {}
-    
+
     # 第二层: 加载全量备份
     full_path = os.path.join(BASE_DIR, "data", "stock_names.json")
+    full_map = {}
     try:
         if os.path.exists(full_path):
             with open(full_path, 'r', encoding='utf-8') as f:
@@ -291,9 +293,8 @@ if not curr_df.empty:
     curr_df.insert(0, '#', range(1, len(curr_df) + 1))
 else:
     sector_amount_w = 0
-# 全市场实时成交额：直接读取 volume_cache.json（去除装饰器缓存）
-with open(VOLUME_CACHE_PATH) as _f:
-    _vc = json.load(_f)
+# 全市场实时成交额：通过带容错的 load_volume_cache() 读取
+_vc = load_volume_cache()
 total_market_yi = _vc.get('realtime_total_yi', 0)
 if not total_market_yi and sector_amounts:
     total_market_yi = sum(sector_amounts.values()) / 10000
@@ -513,10 +514,8 @@ with brief_col:
     top_zt_details = market_summary.get("top_zt_sector_details", {})
     top_vol = market_summary.get("top_vol_sectors", [])
     
-    # 市场量能：实时从 Sina 板块加总计算，30s 缓存
-    # 直接读取 volume_cache.json（去除装饰器缓存）
-    with open(VOLUME_CACHE_PATH) as _f2:
-        _vc2 = json.load(_f2)
+    # 市场量能：通过带容错的 load_volume_cache() 读取
+    _vc2 = load_volume_cache()
     rt_total = _vc2.get('realtime_total_yi', 0)
     # 备用: 如果 volume_cache 为空则尝试实时获取
     if rt_total == 0:

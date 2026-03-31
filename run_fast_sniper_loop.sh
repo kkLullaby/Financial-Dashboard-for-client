@@ -29,9 +29,7 @@ log_msg() {
 
 # 判断是否在开盘时间内
 is_trading_time() {
-    local now=$(date +%H%M%S)
-    local now_val=$(echo "$now" | sed 's/^0//' | sed 's/^0//')
-    
+    local now=$(date +%H%M%S | sed 's/^0*//')  # 去前导零，避免八进制歧义
     # 上午盘: 9:30:00 - 11:30:00
     if [ "$now" -ge 93000 ] && [ "$now" -le 113000 ]; then
         return 0
