@@ -12,7 +12,10 @@ data/radar_stock_names.json
 
 # Cloudflare Tunnel 临时 URL
 tunnel_url.txt
-tunnel_url.txtecho
+
+# Deploy env (contains domain/tunnel sensitive config)
+.deploy.env
+!.deploy.env.example
 
 # 历史备份文件（用 git 自身管理版本）
 *.bak

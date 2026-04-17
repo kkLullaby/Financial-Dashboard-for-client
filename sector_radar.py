@@ -348,22 +348,45 @@ def get_market_sector_ratios():
 
 
 def get_ths_total_market() -> float:
-    """获取 THS 90 板块的全市场成交额（亿元），用于更准确的占比计算"""
+    """获取真正的全市场（沪+深+北证）实时成交额（亿元），由于 THS 行业汇总及 Sina 板块汇总均会漏掉大量未被分类的科创板和北交所个股，故直接拉取大盘指数成交额。"""
     import time
     max_retries = 3
     for attempt in range(max_retries):
         try:
+            df_sina = ak.stock_zh_index_spot_sina()
+            sh_row = df_sina[df_sina['代码'] == 'sh000001']
+            sz_row = df_sina[df_sina['代码'] == 'sz399106']  # 使用深证综指包含全部深市（含创业板）
+            
+            if not sh_row.empty and not sz_row.empty:
+                sh_vol = float(sh_row['成交额'].values[0]) / 1e8
+                sz_vol = float(sz_row['成交额'].values[0]) / 1e8
+                total = sh_vol + sz_vol
+                
+                # 尝试追加北证50
+                bj_vol = 0.0
+                try:
+                    df_bj = ak.stock_zh_index_daily_em(symbol="bj899050")
+                    if not df_bj.empty:
+                        bj_vol = float(df_bj.iloc[-1]['amount']) / 1e8
+                        total += bj_vol
+                except Exception:
+                    pass
+                
+                logging.info(f"✅ 全市场成交额获取成功: 沪({sh_vol:.0f}) + 深({sz_vol:.0f}) + 北({bj_vol:.0f}) = {total:.2f} 亿")
+                return total
+            
+            # 回退逻辑：如果 Sina 失败，尝试原 THS 逻辑
             df_ths = ak.stock_board_industry_summary_ths()
             if df_ths is not None and not df_ths.empty and '总成交额' in df_ths.columns:
                 total = pd.to_numeric(df_ths['总成交额'], errors='coerce').fillna(0).sum()
-                logging.info(f"✅ THS 全市场成交额获取成功: {total:.2f} 亿")
+                logging.info(f"✅ THS(备用) 全市场成交额获取成功: {total:.2f} 亿 (可能偏低)")
                 return float(total)
         except Exception as e:
             if attempt < max_retries - 1:
-                logging.warning(f"THS 获取失败 (尝试 {attempt+1}/{max_retries}), 重试...")
+                logging.warning(f"获取全市场成交额失败(尝试 {attempt+1}/{max_retries}), 重试... 错误: {e}")
                 time.sleep(1)
             else:
-                logging.warning(f"THS 全市场成交额获取失败: {e}")
+                logging.error(f"⚠️ 无法获取全市场成交额: {e}")
     return 0.0
 
 
@@ -419,19 +442,32 @@ def get_market_summary_stats(sina_total_yi: float = 0.0) -> Dict[str, Any]:
             try:
                 sh_hist = ak.stock_zh_index_daily_em(symbol="sh000001")
                 sz_hist = ak.stock_zh_index_daily_em(symbol="sz399001")
+                bj_hist = pd.DataFrame()
+                try:
+                    bj_hist = ak.stock_zh_index_daily_em(symbol="bj899050")
+                except Exception:
+                    pass
+                
                 if sh_hist is not None and not sh_hist.empty and sz_hist is not None and not sz_hist.empty:
                     # 转换日期列为标准格式
                     sh_hist['date_str'] = pd.to_datetime(sh_hist['date']).dt.strftime('%Y-%m-%d')
                     sz_hist['date_str'] = pd.to_datetime(sz_hist['date']).dt.strftime('%Y-%m-%d')
+                    if not bj_hist.empty:
+                        bj_hist['date_str'] = pd.to_datetime(bj_hist['date']).dt.strftime('%Y-%m-%d')
+                        bj_hist = bj_hist[bj_hist['date_str'] != today_str]
+                    
                     # 过滤掉今天的日期
                     sh_hist = sh_hist[sh_hist['date_str'] != today_str]
                     sz_hist = sz_hist[sz_hist['date_str'] != today_str]
+                    
                     if not sh_hist.empty and not sz_hist.empty:
                         # 取过滤后数据的最后一行（即昨日）
                         sh_last = sh_hist.iloc[-1]
                         sz_last = sz_hist.iloc[-1]
-                        logging.info(f"获取昨日数据: SH={sh_last['date']}, SZ={sz_last['date']}")
-                        yest_total_yi = (sh_last['amount'] + sz_last['amount']) / 100000000
+                        bj_amount = bj_hist.iloc[-1]['amount'] if not bj_hist.empty else 0.0
+                        
+                        logging.info(f"获取昨日数据: SH={sh_last['date']}, SZ={sz_last['date']}, BJ_amount={(bj_amount/100000000):.1f}亿")
+                        yest_total_yi = (sh_last['amount'] + sz_last['amount'] + bj_amount) / 100000000
                         # 成功获取后更新缓存（yesterday_date 用实际交易日期，非简单减1天）
                         cache['yesterday_total_yi'] = yest_total_yi
                         cache['yesterday_date'] = calculate_last_trading_day()

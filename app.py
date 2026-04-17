@@ -328,9 +328,11 @@ with metric_col2:
 
 if not curr_df.empty:
     display_df = curr_df[['#', 'stock_code', '证券名称', 'price', 'pct_chg', 'amount_w', 'sector_ratio', '板块名称']].copy()
+    display_df['amount_yi'] = display_df['amount_w'] / 10000
+    display_df = display_df[['#', 'stock_code', '证券名称', 'price', 'pct_chg', 'amount_yi', 'sector_ratio', '板块名称']]
     display_df.rename(columns={
         'stock_code': '证券代码', 'price': '现价', 'pct_chg': '涨跌幅 (%)',
-        'amount_w': '成交额 (万元)', 'sector_ratio': '占比 (%)', '板块名称': '归属'
+        'amount_yi': '成交额(亿元)', 'sector_ratio': '占比 (%)', '板块名称': '归属'
     }, inplace=True)
     
     st.dataframe(
@@ -338,7 +340,7 @@ if not curr_df.empty:
         column_config={
             "#": st.column_config.NumberColumn(format="%d"),
             "涨跌幅 (%)": st.column_config.NumberColumn(format="%.2f%%"),
-            "成交额 (万元)": st.column_config.NumberColumn(format="%.0f"),
+            "成交额(亿元)": st.column_config.NumberColumn(format="%.3f"),
             "占比 (%)": st.column_config.ProgressColumn(format="%.1f%%", min_value=0, max_value=100),
         },
         use_container_width=True, hide_index=True
