@@ -24,12 +24,14 @@ fi
 echo $$ > "$PID_FILE"
 
 log_msg() {
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
+    printf '[%s] %s\n' "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')" "$1" | tee -a "$LOG_FILE"
 }
 
 # 判断是否在开盘时间内
 is_trading_time() {
-    local now=$(date +%H%M%S | sed 's/^0*//')  # 去前导零，避免八进制歧义
+    local now
+    now=$(TZ=Asia/Shanghai date +%H%M%S) || return 1
+    now=$((10#$now))
     # 上午盘: 9:30:00 - 11:30:00
     if [ "$now" -ge 93000 ] && [ "$now" -le 113000 ]; then
         return 0
@@ -50,9 +52,12 @@ while true; do
         tail -n 10000 "$LOG_FILE" > "$LOG_FILE.tmp" && mv "$LOG_FILE.tmp" "$LOG_FILE"
     fi
     if is_trading_time; then
-        cd "$SCRIPT_DIR"
-        python3 fast_sniper.py >> "$LOG_FILE" 2>&1
-        log_msg "✅ 执行完成，等待8秒..."
+        if (cd "$SCRIPT_DIR" && exec python3 fast_sniper.py) >> "$LOG_FILE" 2>&1; then
+            log_msg "✅ 名单更新成功，等待8秒..."
+        else
+            status=$?
+            log_msg "❌ 名单更新失败 (退出码 ${status})，等待8秒重试..."
+        fi
         sleep 8
     else
         log_msg "⏰ 非交易时间，等待30秒检查..."
