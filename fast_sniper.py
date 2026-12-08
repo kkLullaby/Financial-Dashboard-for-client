@@ -1,18 +1,27 @@
+from datetime import datetime, timedelta
+from http.client import HTTPException
 import json
+from math import isfinite
 import os
+import re
+from stat import S_IMODE
+import tempfile
 import time
-import requests
+from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
+
 import pandas as pd
-from pytdx.hq import TdxHq_API
-import threading
-import signal
+
+try:
+    from pytdx.hq import TdxHq_API
+except ImportError:
+    TdxHq_API = None
 
 # ==========================================
 # 1. 动态路径配置 (彻底解决本地与云端路径切换问题)
 # ==========================================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
-os.makedirs(DATA_DIR, exist_ok=True)
 
 # 读取雷达脚本生成的本地 json
 HOT_POOL_PATH = os.path.join(DATA_DIR, "sector_radar.json")
@@ -27,150 +36,165 @@ TDX_SERVERS = [
 
 # 新浪行情接口超时设置
 SINA_TIMEOUT = 3
+TDX_TIMEOUT = 2
+MARKET_ZONE = ZoneInfo("Asia/Shanghai")
+SINA_ENDPOINT = "https://hq.sinajs.cn/list="
+SINA_HEADERS = {"Referer": "https://finance.sina.com.cn", "User-Agent": "Mozilla/5.0"}
 
-def format_tdx_code(code: str):
-    """将标准代码转为 PyTDX 市场格式，并带有防弹清洗逻辑"""
-    code = code.lower().strip()
-    
-    # 1. 暴力提取纯数字部分，把 'bj', 'sh', 'sz' 全部扒掉
-    pure_code = ''.join(filter(str.isdigit, code))
-    if len(pure_code) != 6:
-        return None  # 如果提取后不是6位数字，直接当废点扔掉
-        
-    # 2. 根据前缀或号段精准匹配市场 ID
-    # 沪市 (1)
-    if code.startswith('sh') or pure_code.startswith(('60', '68')):
-        return (1, pure_code)
-    # 深市 (0)
-    elif code.startswith('sz') or pure_code.startswith(('00', '30')):
-        return (0, pure_code)
-    # 北交所 (2)
-    elif code.startswith('bj') or pure_code.startswith(('4', '8', '9')):
-        return (2, pure_code)
-        
-    # 兜底给深市
-    return (0, pure_code)
 
-def format_sina_code(code: str):
-    """将标准代码转为新浪格式 (sh600000, sz000001)"""
-    code = code.lower().strip()
-    pure_code = ''.join(filter(str.isdigit, code))
-    if len(pure_code) != 6:
+def read_sina_text(symbols, timeout):
+    request = Request(SINA_ENDPOINT + symbols, headers=SINA_HEADERS)
+    with urlopen(request, timeout=timeout) as response:
+        if response.status != 200:
+            raise OSError(f"HTTP {response.status}")
+        maximum = 256 * 1024
+        body = response.read(maximum + 1)
+    if len(body) > maximum:
+        raise ValueError("新浪行情响应超出大小限制")
+    return body.decode("gbk", errors="replace")
+
+
+def format_tdx_code(symbol):
+    if not isinstance(symbol, str):
         return None
-    if pure_code.startswith(('60', '68', '5')):
-        return f"sh{pure_code}"
-    else:
-        return f"sz{pure_code}"
+    match = re.fullmatch(r"(sz|sh|bj)?([0-9]{6})", symbol.strip().lower())
+    if not match:
+        return None
+    prefix, code = match.groups()
+    scopes = {"sz": ("00", "30", "15", "16"), "sh": ("60", "68", "5"), "bj": ("4", "8", "92")}
+    market = next((name for name, starts in scopes.items() if code.startswith(starts)), None)
+    if market is None or (prefix is not None and prefix != market):
+        return None
+    return {"sz": 0, "sh": 1, "bj": 2}[market], code
 
-def get_sina_quotes(codes):
-    """通过新浪接口批量获取行情 (备用方案)"""
-    if not codes:
-        return []
-    
-    # 标准化codes
-    sina_codes = []
-    for c in codes:
-        sc = format_sina_code(c)
-        if sc:
-            sina_codes.append(sc)
-    
-    if not sina_codes:
-        return []
-    
-    results = []
-    
-    # 分批请求，每批30只
-    batch_size = 30
-    headers = {
-        'Referer': 'https://finance.sina.com.cn',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+
+def normalize_quote(quote, source):
+    price = float(quote["price"])
+    last_close = float(quote["last_close"])
+    volume = float(quote["vol"])
+    buy_volume = float(quote.get("b_vol", 0))
+    if (not all(isfinite(x) for x in (price, last_close, volume, buy_volume))
+            or price <= 0 or last_close <= 0 or volume < 0 or buy_volume < 0):
+        raise ValueError("行情数值无效")
+    return {
+        "market": quote["market"], "code": quote["code"], "name": quote.get("name") or "",
+        "price": price, "last_close": last_close, "vol": volume, "b_vol": buy_volume,
+        "quote_source": source, "quote_timestamp": quote.get("quote_timestamp"),
     }
-    
-    for i in range(0, len(sina_codes), batch_size):
-        batch = sina_codes[i:i + batch_size]
-        url = f"https://hq.sinajs.cn/list={','.join(batch)}"
-        
-        try:
-            resp = requests.get(url, headers=headers, timeout=SINA_TIMEOUT)
-            resp.encoding = 'gbk'
-            
-            lines = resp.text.strip().split('\n')
-            for line in lines:
-                if '="' not in line:
-                    continue
-                left, right = line.split('="')
-                stock_code = left.split('_')[-1]
-                data_str = right.strip('";')
-                data_parts = data_str.split(',')
-                
-                if len(data_parts) < 10:
-                    continue
-                
-                try:
-                    name = data_parts[0]
-                    prev_close = float(data_parts[2]) if data_parts[2] and data_parts[2] != '-' else 0
-                    price = float(data_parts[3]) if data_parts[3] and data_parts[3] != '-' else 0
-                    vol = float(data_parts[8]) / 100 if len(data_parts) > 8 and data_parts[8] else 0
-                    
-                    # 计算涨跌幅
-                    pct_chg = 0
-                    if prev_close > 0:
-                        pct_chg = (price - prev_close) / prev_close * 100
-                    
-                    # 市场ID
-                    market = 1 if stock_code.startswith('sh') else 0
-                    pure_code = stock_code[2:]
-                    
-                    results.append({
-                        'code': pure_code,
-                        'name': name,
-                        'market': market,
-                        'price': price,
-                        'last_close': prev_close,
-                        'vol': vol,
-                        'b_vol': 0  # Sina不提供主动买入量
-                    })
-                except:
-                    continue
-        except:
+
+
+def parse_sina_quotes(body, expected, now):
+    """Bind responses to the requested market/code and the current Shanghai date."""
+    results = {}
+    duplicates = set()
+    for line in body.splitlines():
+        match = re.fullmatch(r'\s*var hq_str_((?:sz|sh)[0-9]{6})="([^"]*)";?\s*', line)
+        if not match:
             continue
-    
+        key = format_tdx_code(match[1])
+        if key not in expected or key in duplicates:
+            continue
+        if key in results:
+            duplicates.add(key)
+            del results[key]
+            continue
+        fields = match[2].split(",")
+        if len(fields) < 32:
+            continue
+        try:
+            timestamp = datetime.strptime(fields[30] + " " + fields[31], "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=MARKET_ZONE)
+            if timestamp.date() != now.date() or timestamp > now + timedelta(seconds=5):
+                continue
+            results[key] = normalize_quote({
+                "market": key[0], "code": key[1], "name": fields[0],
+                "last_close": fields[2], "price": fields[3], "vol": float(fields[8]) / 100,
+                "quote_timestamp": timestamp.isoformat(),
+            }, "sina")
+        except (TypeError, ValueError):
+            continue
     return results
 
-def get_quote_with_timeout(api, stock_list, timeout_sec=2):
-    """带超时的行情获取 (防止特定股票导致挂起)"""
-    result = {'data': None, 'error': None}
-    
-    def _get():
+
+def get_sina_quotes(keys):
+    # The existing HTTP adapter supports Shanghai and Shenzhen. Never send a
+    # Beijing stock as a Shenzhen symbol.
+    supported = [key for key in keys if key[0] in (0, 1)]
+    if len(supported) != len(keys):
+        print(f"新浪备用源不支持的市场标的：{len(keys) - len(supported)} 只")
+    results = {}
+    for offset in range(0, len(supported), 30):
+        batch = supported[offset:offset + 30]
+        symbols = [("sh" if market == 1 else "sz") + code for market, code in batch]
         try:
-            result['data'] = api.get_security_quotes(stock_list)
-        except Exception as e:
-            result['error'] = str(e)
-    
-    t = threading.Thread(target=_get)
-    t.daemon = True
-    t.start()
-    t.join(timeout_sec)
-    
-    if t.is_alive():
-        return None  # 超时返回None
-    return result['data']
+            body = read_sina_text(",".join(symbols), SINA_TIMEOUT)
+            results.update(parse_sina_quotes(body, set(batch), datetime.now(MARKET_ZONE)))
+        except (HTTPException, OSError, ValueError) as error:
+            print(f"新浪批次 {offset // 30 + 1} 请求失败：{type(error).__name__}")
+    return results
+
+
+def get_tdx_quotes(keys):
+    if TdxHq_API is None:
+        print("通达信依赖不可用")
+        return {}
+    api = TdxHq_API(auto_retry=False)
+    try:
+        for server in TDX_SERVERS:
+            try:
+                if api.connect(server["ip"], server["port"], time_out=TDX_TIMEOUT):
+                    break
+                print(f"通达信连接失败：{server['name']}")
+            except Exception as error:
+                print(f"通达信连接失败：{server['name']}（{type(error).__name__}）")
+            try:
+                api.disconnect()
+            except (AttributeError, OSError) as error:
+                print(f"通达信连接清理失败：{type(error).__name__}")
+        else:
+            return {}
+
+        results = {}
+        for offset in range(0, len(keys), 80):
+            batch = keys[offset:offset + 80]
+            expected = set(batch)
+            try:
+                quotes = api.get_security_quotes(batch) or []
+            except Exception as error:
+                print(f"通达信批次 {offset // 80 + 1} 请求失败：{type(error).__name__}")
+                break
+            if not quotes:
+                print(f"通达信批次 {offset // 80 + 1} 未返回行情")
+                break
+            duplicates = set()
+            for quote in quotes:
+                try:
+                    key = quote["market"], quote["code"]
+                    if type(key[0]) is not int or key not in expected or key in duplicates:
+                        continue
+                    if key in results:
+                        duplicates.add(key)
+                        del results[key]
+                        continue
+                    results[key] = normalize_quote(quote, "tdx")
+                except (KeyError, TypeError, ValueError):
+                    continue
+        return results
+    finally:
+        try:
+            api.disconnect()
+        except (AttributeError, OSError) as error:
+            print(f"通达信连接清理失败：{type(error).__name__}")
+
 
 def get_macro_data():
     start_time = time.time()
     codes = "fx_susdcnh,hf_GC,hf_CL,nf_T0,nf_TL0"
-    url = f"https://hq.sinajs.cn/list={codes}"
-    headers = {
-        'Referer': 'https://finance.sina.com.cn',
-        'User-Agent': 'Mozilla/5.0'
-    }
     
     macro_result = {}
     for attempt in range(3):
         try:
-            response = requests.get(url, headers=headers, timeout=2)
-            response.raise_for_status()
-            str_lines = response.text.strip().split('\n')
+            str_lines = read_sina_text(codes, timeout=2).splitlines()
             
             for line in str_lines:
                 if not line or '=' not in line: continue
@@ -220,22 +244,23 @@ def get_macro_data():
 def main():
     start_time = time.time()
     
-    # --- 步骤 0: 并行拉取宏观数据 ---
-    macro_data = get_macro_data()
-    
+    mode = os.environ.get("FAST_SNIPER_QUOTE_MODE", "tdx-first")
+    if mode not in ("tdx-first", "sina-only"):
+        print("无效 FAST_SNIPER_QUOTE_MODE，使用 tdx-first 或 sina-only")
+        return 1
+
     # --- 步骤 1: 瞬间加载预设池 ---
     try:
         with open(HOT_POOL_PATH, 'r', encoding='utf-8') as f:
             hot_pool = json.load(f)
-    except FileNotFoundError:
-        print(f"⚠️ 未找到雷达数据，使用空数据池回退进行测试。")
-        hot_pool = {"candidate_stocks": [], "my_stocks": [], "news": "No news."}
+    except (OSError, ValueError) as error:
+        print(f"读取雷达名单失败：{type(error).__name__}")
+        return 1
         
     # 安全提取数据，防止 key 不存在
     candidates = hot_pool.get("candidate_stocks", [])
     # 兼容新格式({"code": xxx, "name": xxx})和旧格式("xxx")
-    if candidates and isinstance(candidates[0], dict):
-        candidates = [c.get("code", "") for c in candidates if c.get("code")]
+    candidates = [row.get("code") if isinstance(row, dict) else row for row in candidates]
     my_stocks = hot_pool.get('my_stocks', [])
     news = hot_pool.get('news', '')
 
@@ -256,66 +281,26 @@ def main():
             candidates = list(dict.fromkeys(zt_codes))  # 去重保序
             print(f"⚠️ 候选池为空，回落至当日涨停板股票 {len(candidates)} 只作为监控池")
 
-    all_codes = list(set(candidates + my_stocks))
-    if not all_codes:
-        print("⚠️ 股票池为空，直接退出。")
-        return
-        
-    query_list = [format_tdx_code(c) for c in all_codes]
-    query_list = [q for q in query_list if q is not None]
-    
-    # --- 步骤 2: PyTDX 闪电直连与容错轮询 ---
-    api = TdxHq_API(auto_retry=True)
-    connected = False
-    tdx_works = False
-    
-    for server in TDX_SERVERS:
-        print(f"尝试连接 {server['name']} ({server['ip']})...", end="")
-        try:
-            if api.connect(server['ip'], server['port']):
-                print(" ✅ 成功")
-                connected = True
-                break
-        except Exception:
-            print(" ❌ 超时")
-            
-    if not connected:
-        print("🚨 所有行情服务器均连接失败，请检查网络或关闭代理！")
-        return
-        
-    # --- 步骤 3: 批量快照请求 (带超时保护) ---
-    quotes = []
-    try:
-        chunk_size = 80
-        for i in range(0, len(query_list), chunk_size):
-            chunk = query_list[i:i + chunk_size]
-            
-            # 使用带超时的获取 (每只股票最多等待2秒)
-            q = get_quote_with_timeout(api, chunk, timeout_sec=2)
-            
-            if q:
-                quotes.extend(q)
-            else:
-                # TDX超时，标记失败，稍后用Sina备用
-                print(f"  批次 {i//chunk_size + 1} TDX超时，切换至Sina备用...")
-                tdx_works = False
-                break
-    finally:
-        api.disconnect()
-    
-    # 如果TDX完全失败，使用Sina备用
-    if not quotes:
-        print("⚠️ TDX行情获取失败，启用新浪备用接口...")
-        quotes = get_sina_quotes(all_codes)
-        if quotes:
-            print(f"✅ Sina备用接口获取成功，共 {len(quotes)} 条")
-    
-    if not quotes:
-        print("⚠️ 未获取到任何行情数据。")
-        return
-        
+    holding_keys = {format_tdx_code(code) for code in my_stocks}
+    query_list = list(dict.fromkeys(format_tdx_code(code) for code in candidates + my_stocks))
+    if not query_list or None in query_list:
+        print("股票池为空或缺少明确的股票市场代码")
+        return 1
+
+    quotes = get_tdx_quotes(query_list) if mode == "tdx-first" else {}
+    missing = [key for key in query_list if key not in quotes]
+    if missing:
+        print(f"通过新浪 HTTPS 读取 {len(missing)} 只缺少行情的股票")
+        fallback = get_sina_quotes(missing)
+        quotes.update({key: fallback[key] for key in missing if key in fallback})
+    missing = [key for key in query_list if key not in quotes]
+    if missing:
+        print(f"行情不齐：{len(quotes)}/{len(query_list)} 只。保留上一份名单及更新时间。")
+        return 1
+
+    macro_data = get_macro_data()
     # --- 步骤 4: Pandas 内存极速过滤 ---
-    df = pd.DataFrame(quotes)
+    df = pd.DataFrame([quotes[key] for key in query_list])
     
     df['pct_chg'] = df.apply(
         lambda row: (row['price'] - row['last_close']) / row['last_close'] * 100 if row['last_close'] > 0 else 0, 
@@ -331,7 +316,7 @@ def main():
         return f"{prefix}{row['code']}"
         
     df['stock_code'] = df.apply(restore_code, axis=1)
-    df['is_holding'] = df['stock_code'].isin(my_stocks)
+    df['is_holding'] = [(market, code) in holding_keys for market, code in query_list]
     
     # 计算主动买盘占比 (Sina数据b_vol=0，使用默认50)
     df['buy_vol_ratio'] = df.apply(
@@ -339,6 +324,8 @@ def main():
         axis=1
     )
     
+    df['buy_vol_ratio_estimated'] = (df['vol'] <= 0) | (df['b_vol'] <= 0)
+
     # 硬逻辑过滤
     mask_holding = df['is_holding'] == True
     # 候选股额外要求：实时涨跌幅 > 3%（排除假强股），买盘比 >= 50.0 (修复新浪备用数据被团灭的BUG)
@@ -347,33 +334,54 @@ def main():
     df_final = df[mask_holding | mask_filtered]
     
     # --- 步骤 5: 数据组装与落盘 ---
-    export_cols = ['stock_code', 'price', 'pct_chg', 'vol', 'buy_vol_ratio', 'is_holding']
+    export_cols = ['stock_code', 'price', 'pct_chg', 'vol', 'buy_vol_ratio', 'is_holding',
+                   'quote_source', 'quote_timestamp', 'buy_vol_ratio_estimated']
     if 'name' in df_final.columns:
         export_cols.append('name')
         
     result = {
         "timestamp": time.time(),
+        "quote_mode": mode,
+        "quotes_requested": len(query_list),
+        "quotes_from_sina": sum(row["quote_source"] == "sina" for row in quotes.values()),
         "macro_indicators": macro_data,
         "news_catalyst": news,
         "valid_targets": df_final[export_cols].to_dict(orient='records')
     }
     
-    # 数据落盘 (原子写入)
+    # Publish only after all requested identities have a quote and serialization succeeds.
+    tmp_path = None
     try:
-        tmp_path = MARKET_DATA_PATH + '.tmp'
-        with open(tmp_path, 'w', encoding='utf-8') as f:
-            json.dump(result, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
+        try:
+            mode_bits = S_IMODE(os.stat(MARKET_DATA_PATH).st_mode)
+        except FileNotFoundError:
+            mask = os.umask(0)
+            os.umask(mask)
+            mode_bits = 0o666 & ~mask
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(MARKET_DATA_PATH),
+                                         prefix=".fast_sniper.", delete=False) as file:
+            tmp_path = file.name
+            os.fchmod(file.fileno(), mode_bits)
+            json.dump(result, file, ensure_ascii=False, indent=2, allow_nan=False)
+            file.flush()
+            os.fsync(file.fileno())
         os.replace(tmp_path, MARKET_DATA_PATH)
-        print(f"📁 狙击手数据已写入: {MARKET_DATA_PATH}")
-    except Exception as e:
-        print(f"写入失败: {e}")
-        with open(os.path.join(DATA_DIR, 'market_data_fallback.json'), 'w', encoding='utf-8') as f:
-            json.dump(result, f, ensure_ascii=False, indent=2)
+    except (OSError, ValueError, TypeError) as error:
+        print(f"写入失败：{error}")
+        return 1
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                print(f"清理临时文件失败：{error}")
 
     elapsed = time.time() - start_time
-    print(f"⚡ 狙击手脚本全流程耗时 (含宏观): {elapsed*1000:.2f} ms")
+    print(f"名单已写入：{len(df_final)} 只，{elapsed:.2f} 秒")
+    return 0
 
-if __name__ == '__main__':  
-    main()
+
+if __name__ == "__main__":
+    raise SystemExit(main())
